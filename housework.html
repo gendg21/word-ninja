@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Word Ninja: Housework Arcade</title>
+    <link href="https://fonts.googleapis.com/css2?family=Bangers&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <style>
+        :root { --neon-blue: #00f3ff; --neon-pink: #ff00ff; --gold: #ffd700; }
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; font-family: 'Bangers', cursive; }
+        
+        #webcam { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); z-index: 1; }
+        #gameCanvas { position: absolute; top: 0; left: 0; z-index: 2; pointer-events: none; }
+
+        /* UI Styling */
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; pointer-events: none; display: none; }
+        .score-card { position: absolute; top: 20px; width: 200px; padding: 10px; text-align: center; background: rgba(0,0,0,0.7); border: 3px solid #fff; border-radius: 15px; color: #fff; }
+        #team-l { left: 20px; border-color: var(--neon-blue); }
+        #team-r { right: 20px; border-color: var(--neon-pink); }
+        .score-val { font-size: 3rem; display: block; }
+        #timer { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); font-size: 5rem; color: var(--gold); }
+        #target-display { position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%); background: #fff; padding: 10px 40px; border-radius: 50px; border: 5px solid #333; font-size: 3.5rem; text-align: center; }
+
+        /* Intro Screen */
+        #intro { position: fixed; inset: 0; z-index: 100; background: radial-gradient(circle, #1b1b2f, #000); display: flex; flex-direction: column; align-items: center; justify-content: center; color: white; }
+        #start-btn { padding: 20px 60px; font-size: 3rem; font-family: 'Bangers'; background: var(--neon-pink); border: none; color: white; border-radius: 50px; cursor: pointer; box-shadow: 0 0 20px var(--neon-pink); }
+    </style>
+</head>
+<body>
+
+    <video id="webcam" autoplay playsinline></video>
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="intro">
+        <h1 style="font-size: 7rem; margin: 0;">🍉 WORD NINJA</h1>
+        <p style="font-size: 1.5rem; margin-bottom: 30px;">SLICE THE CORRECT HOUSEWORK!</p>
+        <button id="start-btn">START GAME</button>
+    </div>
+
+    <div id="ui-layer">
+        <div id="team-l" class="score-card">BROOM<span class="score-val" id="s-l">0</span></div>
+        <div id="team-r" class="score-card">WINDOWS<span class="score-val" id="s-r">0</span></div>
+        <div id="timer">60</div>
+        <div id="target-display">TARGET: <span id="word-txt">---</span></div>
+    </div>
+
+<script>
+const VOCAB_DATA = {
+    "sweep the floor": "🧹",
+    "wash the clothes": "🧺",
+    "iron the clothes": "👔",
+    "dust the table": "🧤",
+    "clean the windows": "🧽",
+    "wash the dishes": "🍽️",
+    "take out the trash": "🗑️",
+    "cook food": "🍳"
+};
+const VOCAB_KEYS = Object.keys(VOCAB_DATA);
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('webcam');
+
+let scoreL = 0, scoreR = 0, timeLeft = 60, currentTarget = "";
+let objects = [], handsData = [], particles = [];
+let trails = { left: [], right: [] };
+let gameActive = false;
+
+// --- AUDIO SYSTEM ---
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function playTone(freq, type, dur) {
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + dur);
+    g.gain.setValueAtTime(0.1, audioCtx.currentTime);
+    g.gain.linearRampToValueAtTime(0, audioCtx.currentTime + dur);
+    osc.connect(g); g.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime + dur);
+}
+
+// --- GAME OBJECTS ---
+class Housework {
+    constructor(side) {
+        this.side = side;
+        this.key = Math.random() < 0.3 ? currentTarget : VOCAB_KEYS[Math.floor(Math.random()*VOCAB_KEYS.length)];
+        this.icon = VOCAB_DATA[this.key];
+        this.isBomb = Math.random() < 0.1;
+        this.radius = 65;
+        this.x = side === 'left' ? Math.random() * (canvas.width/2 - 150) + 75 : Math.random() * (canvas.width/2 - 150) + canvas.width/2 + 75;
+        this.y = canvas.height + 50;
+        this.vy = -(Math.random() * 5 + 12);
+        this.vx = (Math.random() - 0.5) * 3;
+        this.gravity = 0.18;
+        this.sliced = false;
+    }
+    update() { this.x += this.vx; this.vy += this.gravity; this.y += this.vy; }
+    draw() {
+        ctx.save();
+        ctx.shadowBlur = 15; ctx.shadowColor = "rgba(0,0,0,0.5)";
+        ctx.fillStyle = this.isBomb ? "#333" : "#fff";
+        ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2); ctx.fill();
+        ctx.lineWidth = 4; ctx.strokeStyle = this.isBomb ? "red" : "#ff9f43"; ctx.stroke();
+        ctx.fillStyle = "#000"; ctx.font = "40px Arial"; ctx.textAlign = "center";
+        ctx.fillText(this.isBomb ? "💣" : this.icon, this.x, this.y + 15);
+        ctx.font = "16px Bangers"; ctx.fillText(this.isBomb ? "BOMB" : this.key.toUpperCase(), this.x, this.y + 40);
+        ctx.restore();
+    }
+}
+
+// --- PARTICLE EFFECT ---
+function createBurst(x, y, color) {
+    for(let i=0; i<10; i++) {
+        particles.push({ x, y, vx: (Math.random()-0.5)*10, vy: (Math.random()-0.5)*10, life: 1, color });
+    }
+}
+
+// --- CORE LOGIC ---
+async function setupTracking() {
+    const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+    hands.setOptions({ maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: 0.5 }); // Complexity 0 = Fast
+    hands.onResults(res => { handsData = res.multiHandLandmarks || []; });
+    const cam = new Camera(video, { onFrame: async () => { await hands.send({image: video}); }, width: 1280, height: 720 });
+    cam.start();
+}
+
+function startGame() {
+    gameActive = true;
+    document.getElementById('intro').style.display = 'none';
+    document.getElementById('ui-layer').style.display = 'block';
+    nextTarget();
+    setInterval(() => { if(timeLeft > 0) timeLeft--; document.getElementById('timer').innerText = timeLeft; }, 1000);
+    setInterval(() => { if(gameActive){ objects.push(new Housework('left')); objects.push(new Housework('right')); } }, 1500);
+    loop();
+}
+
+function nextTarget() {
+    currentTarget = VOCAB_KEYS[Math.floor(Math.random() * VOCAB_KEYS.length)];
+    document.getElementById('word-txt').innerText = currentTarget.toUpperCase();
+}
+
+function loop() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    
+    // Draw Slicing Trails
+    [trails.left, trails.right].forEach((trail, i) => {
+        if(trail.length < 2) return;
+        ctx.beginPath();
+        ctx.strokeStyle = i === 0 ? "#00f3ff" : "#ff00ff";
+        ctx.lineWidth = 10; ctx.lineCap = "round";
+        ctx.moveTo(trail[0].x, trail[0].y);
+        for(let p of trail) ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+        if(trail.length > 5) trail.shift();
+    });
+
+    // Tracking & Collision
+    handsData.forEach(hand => {
+        const tip = hand[8];
+        const x = (1 - tip.x) * canvas.width;
+        const y = tip.y * canvas.height;
+        const side = x < canvas.width/2 ? 'left' : 'right';
+        trails[side].push({x, y});
+
+        objects.forEach(obj => {
+            if(!obj.sliced && Math.hypot(obj.x - x, obj.y - y) < obj.radius) {
+                obj.sliced = true;
+                createBurst(obj.x, obj.y, obj.isBomb ? "red" : "white");
+                if(obj.isBomb) {
+                    playTone(100, 'sawtooth', 0.4);
+                    if(side==='left') scoreL = Math.max(0, scoreL-10); else scoreR = Math.max(0, scoreR-10);
+                } else if(obj.key === currentTarget) {
+                    playTone(600, 'sine', 0.1);
+                    if(side==='left') scoreL += 10; else scoreR += 10;
+                    nextTarget();
+                }
+                document.getElementById('s-l').innerText = scoreL;
+                document.getElementById('s-r').innerText = scoreR;
+            }
+        });
+    });
+
+    // Update Particles
+    particles = particles.filter(p => {
+        p.x += p.vx; p.y += p.vy; p.life -= 0.02;
+        ctx.fillStyle = `rgba(255,255,255,${p.life})`;
+        ctx.fillRect(p.x, p.y, 4, 4);
+        return p.life > 0;
+    });
+
+    // Update Objects
+    objects = objects.filter(o => !o.sliced && o.y < canvas.height + 100);
+    objects.forEach(o => { o.update(); o.draw(); });
+
+    requestAnimationFrame(loop);
+}
+
+window.addEventListener('resize', () => { canvas.width = window.innerWidth; canvas.height = window.innerHeight; });
+document.getElementById('start-btn').onclick = () => { canvas.width = window.innerWidth; canvas.height = window.innerHeight; startGame(); };
+setupTracking();
+</script>
+</body>
+</html>
